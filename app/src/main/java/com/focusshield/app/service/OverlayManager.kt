@@ -5,12 +5,14 @@ import android.graphics.Color
 import android.graphics.PixelFormat
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.CountDownTimer
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.View
 import android.view.WindowManager
 import android.widget.Button
@@ -24,6 +26,7 @@ class OverlayManager(private val context: Context) {
         context.applicationContext.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private val mainHandler = Handler(Looper.getMainLooper())
 
+    @Volatile
     private var overlayView: View? = null
     private var activeTimer: CountDownTimer? = null
 
@@ -34,13 +37,20 @@ class OverlayManager(private val context: Context) {
         sessionMinutes: Int,
         onRedirectReading: () -> Unit,
         onCloseTikTok: () -> Unit,
-        onBypass: () -> Unit
+        onBypass: () -> Unit,
+        onOverlayFailed: () -> Unit = {}
     ) {
         mainHandler.post {
-            if (!Settings.canDrawOverlays(context)) return@post
+            if (!Settings.canDrawOverlays(context)) {
+                onOverlayFailed()
+                return@post
+            }
             dismissInternal()
 
-            val root = createRootContainer()
+            val root = createRootContainer(onBackPressed = {
+                dismissInternal()
+                onCloseTikTok()
+            })
 
             val badge = createTextView(
                 text = "FOCUSSHIELD",
@@ -105,7 +115,10 @@ class OverlayManager(private val context: Context) {
             }
             root.addView(bypassButton, buttonLayoutParams(0))
 
-            attachOverlay(root)
+            if (!attachOverlay(root)) {
+                onOverlayFailed()
+                return@post
+            }
 
             activeTimer = object : CountDownTimer(frictionSeconds * 1000L, 1000L) {
                 override fun onTick(millisUntilFinished: Long) {
@@ -127,13 +140,21 @@ class OverlayManager(private val context: Context) {
     fun showCooldownOverlay(
         remainingMillis: Long,
         onRedirectReading: () -> Unit,
-        onCloseTikTok: () -> Unit
+        onCloseTikTok: () -> Unit,
+        onCooldownFinished: () -> Unit = {},
+        onOverlayFailed: () -> Unit = {}
     ) {
         mainHandler.post {
-            if (!Settings.canDrawOverlays(context)) return@post
+            if (!Settings.canDrawOverlays(context)) {
+                onOverlayFailed()
+                return@post
+            }
             dismissInternal()
 
-            val root = createRootContainer()
+            val root = createRootContainer(onBackPressed = {
+                dismissInternal()
+                onCloseTikTok()
+            })
 
             val badge = createTextView(
                 text = "COOLDOWN ACTIF",
@@ -187,7 +208,10 @@ class OverlayManager(private val context: Context) {
             }
             root.addView(closeButton, buttonLayoutParams(0))
 
-            attachOverlay(root)
+            if (!attachOverlay(root)) {
+                onOverlayFailed()
+                return@post
+            }
 
             activeTimer = object : CountDownTimer(remainingMillis.coerceAtLeast(1000L), 1000L) {
                 override fun onTick(millisUntilFinished: Long) {
@@ -197,6 +221,7 @@ class OverlayManager(private val context: Context) {
                 override fun onFinish() {
                     remainingText.text = "00:00"
                     dismissInternal()
+                    onCooldownFinished()
                 }
             }.start()
         }
@@ -221,36 +246,50 @@ class OverlayManager(private val context: Context) {
         overlayView = null
     }
 
-    private fun attachOverlay(view: View) {
+    private fun attachOverlay(view: View): Boolean {
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_FULLSCREEN or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL,
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.OPAQUE
         ).apply {
             gravity = Gravity.CENTER
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
-        try {
+        return try {
             windowManager.addView(view, params)
             overlayView = view
+            view.requestFocus()
+            true
         } catch (_: Exception) {
             overlayView = null
+            false
         }
     }
 
-    private fun createRootContainer(): LinearLayout {
+    private fun createRootContainer(onBackPressed: () -> Unit): LinearLayout {
         val padH = dp(28)
         val padV = dp(40)
-        return LinearLayout(context).apply {
+        return object : LinearLayout(context) {
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                if (event.keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP) {
+                    onBackPressed()
+                    return true
+                }
+                return super.dispatchKeyEvent(event)
+            }
+        }.apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
             setBackgroundColor(Color.parseColor("#0F0F0F"))
             setPadding(padH, padV, padH, padV)
             isClickable = true
             isFocusable = true
+            isFocusableInTouchMode = true
         }
     }
 

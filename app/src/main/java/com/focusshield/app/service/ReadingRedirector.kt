@@ -18,7 +18,7 @@ object ReadingRedirector {
 
     const val DEFAULT_LNREADER_PACKAGE = "com.rajarsheechatterjee.LNReader"
 
-    private val mainHandler = Handler(Looper.getMainLooper())
+    private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
     fun resolveTargetApp(
         context: Context,
@@ -46,11 +46,28 @@ object ReadingRedirector {
         }
 
         val installedApps = getInstalledLaunchableApps(context)
-        val fallback = installedApps.firstOrNull { app ->
+        return findMatchingReadingApp(installedApps, overridePkg)
+    }
+
+    internal fun findMatchingReadingApp(
+        installedApps: List<DetectedReadingApp>,
+        customPackageOverride: String? = null
+    ): DetectedReadingApp? {
+        val overridePkg = customPackageOverride?.trim().orEmpty()
+        if (overridePkg.isNotEmpty()) {
+            installedApps.firstOrNull { it.packageName == overridePkg }?.let {
+                return it.copy(isCustomOverride = true)
+            }
+        }
+
+        installedApps.firstOrNull { it.packageName == DEFAULT_LNREADER_PACKAGE }?.let {
+            return it.copy(isCustomOverride = false)
+        }
+
+        return installedApps.firstOrNull { app ->
             app.packageName.contains("lnreader", ignoreCase = true) ||
                 app.label.contains("lnreader", ignoreCase = true)
-        }
-        return fallback?.copy(isCustomOverride = false)
+        }?.copy(isCustomOverride = false)
     }
 
     fun getInstalledLaunchableApps(context: Context): List<DetectedReadingApp> {

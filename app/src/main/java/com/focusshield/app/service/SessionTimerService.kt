@@ -47,6 +47,7 @@ class SessionTimerService : Service() {
             }
 
             ACTION_START_SESSION, null -> {
+                isRunning = true
                 val expiresAt = intent?.getLongExtra(EXTRA_EXPIRES_AT, 0L) ?: 0L
                 val remaining = (expiresAt - System.currentTimeMillis()).coerceAtLeast(1000L)
                 startForegroundWithNotification(
@@ -144,6 +145,7 @@ class SessionTimerService : Service() {
     }
 
     private fun stopSessionTimer() {
+        isRunning = false
         timerJob?.cancel()
         timerJob = null
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -151,6 +153,7 @@ class SessionTimerService : Service() {
     }
 
     override fun onDestroy() {
+        isRunning = false
         timerJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()
@@ -164,19 +167,24 @@ class SessionTimerService : Service() {
         private const val CHANNEL_ID = "focus_shield_session_channel"
         private const val NOTIFICATION_ID = 4102
 
+        @Volatile
+        var isRunning: Boolean = false
+            private set
+
         fun start(context: Context, expiresAtMillis: Long) {
             val intent = Intent(context, SessionTimerService::class.java).apply {
                 action = ACTION_START_SESSION
                 putExtra(EXTRA_EXPIRES_AT, expiresAtMillis)
             }
-            ContextCompat.startForegroundService(context, intent)
+            try {
+                ContextCompat.startForegroundService(context, intent)
+            } catch (_: Exception) {
+                // Gracefully avoid crashing AccessibilityService if FGS start is blocked
+            }
         }
 
         fun stop(context: Context) {
-            val intent = Intent(context, SessionTimerService::class.java).apply {
-                action = ACTION_STOP_SESSION
-            }
-            context.startService(intent)
+            context.stopService(Intent(context, SessionTimerService::class.java))
         }
     }
 }

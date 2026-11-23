@@ -19,6 +19,10 @@ class TikTokDetectorService : AccessibilityService() {
     private lateinit var overlayManager: OverlayManager
     private lateinit var repository: FocusShieldRepository
 
+    @Volatile
+    private var isInterceptionInFlight: Boolean = false
+    private var lastHandledAtMillis: Long = 0L
+
     override fun onServiceConnected() {
         super.onServiceConnected()
         instanceRef = WeakReference(this)
@@ -29,7 +33,9 @@ class TikTokDetectorService : AccessibilityService() {
         serviceScope.launch {
             val effective = repository.getEffectiveState()
             if (effective.state == ShieldState.SESSION_ALLOWED && effective.remainingMillis() > 0L) {
-                SessionTimerService.start(applicationContext, effective.expiresAtMillis)
+                if (!SessionTimerService.isRunning) {
+                    SessionTimerService.start(applicationContext, effective.expiresAtMillis)
+                }
             } else if (effective.state == ShieldState.FRICTION_ACTIVE) {
                 repository.setIdle()
             }
@@ -41,23 +47,28 @@ class TikTokDetectorService : AccessibilityService() {
             return
         }
 
-        val targetPackage = event.packageName?.toString() ?: return
-
-        // Explicitly ignore own package and SystemUI to prevent any infinite loop
-        if (targetPackage == packageName || targetPackage == SYSTEM_UI_PACKAGE) {
+        val targetPackage = event.packageName?.toString()
+        if (!shouldInterceptPackage(targetPackage, packageName)) {
             return
         }
 
-        if (targetPackage !in TIKTOK_PACKAGES) {
+        if (isInterceptionInFlight || overlayManager.isShowing()) {
             return
         }
 
-        if (overlayManager.isShowing()) {
+        val now = System.currentTimeMillis()
+        if (now - lastHandledAtMillis < EVENT_DEBOUNCE_MS) {
             return
         }
+        lastHandledAtMillis = now
+        isInterceptionInFlight = true
 
         serviceScope.launch {
-            handleTikTokDetected(targetPackage)
+            try {
+                handleTikTokDetected(targetPackage!!)
+            } catch (_: Exception) {
+                isInterceptionInFlight = false
+            }
         }
     }
 
@@ -67,7 +78,8 @@ class TikTokDetectorService : AccessibilityService() {
 
         when (currentState.state) {
             ShieldState.SESSION_ALLOWED -> {
-                if (currentState.remainingMillis() > 0L) {
+                isInterceptionInFlight = false
+                if (currentState.remainingMillis() > 0L && !SessionTimerService.isRunning) {
                     SessionTimerService.start(applicationContext, currentState.expiresAtMillis)
                 }
             }
@@ -78,6 +90,7 @@ class TikTokDetectorService : AccessibilityService() {
                     overlayManager.showCooldownOverlay(
                         remainingMillis = remaining,
                         onRedirectReading = {
+                            isInterceptionInFlight = false
                             serviceScope.launch {
                                 repository.recordInterceptionEvent(
                                     appPackage = detectedPackage,
@@ -91,6 +104,7 @@ class TikTokDetectorService : AccessibilityService() {
                             }
                         },
                         onCloseTikTok = {
+                            isInterceptionInFlight = false
                             serviceScope.launch {
                                 repository.recordInterceptionEvent(
                                     appPackage = detectedPackage,
@@ -98,6 +112,15 @@ class TikTokDetectorService : AccessibilityService() {
                                 )
                                 performGlobalAction(GLOBAL_ACTION_HOME)
                             }
+                        },
+                        onCooldownFinished = {
+                            isInterceptionInFlight = false
+                            serviceScope.launch {
+                                repository.setIdle()
+                            }
+                        },
+                        onOverlayFailed = {
+                            isInterceptionInFlight = false
                         }
                     )
                 } else {
@@ -120,6 +143,7 @@ class TikTokDetectorService : AccessibilityService() {
             frictionSeconds = settings.frictionDurationSec,
             sessionMinutes = settings.sessionDurationMin,
             onRedirectReading = {
+                isInterceptionInFlight = false
                 serviceScope.launch {
                     repository.recordInterceptionEvent(
                         appPackage = detectedPackage,
@@ -134,6 +158,7 @@ class TikTokDetectorService : AccessibilityService() {
                 }
             },
             onCloseTikTok = {
+                isInterceptionInFlight = false
                 serviceScope.launch {
                     repository.recordInterceptionEvent(
                         appPackage = detectedPackage,
@@ -144,6 +169,7 @@ class TikTokDetectorService : AccessibilityService() {
                 }
             },
             onBypass = {
+                isInterceptionInFlight = false
                 serviceScope.launch {
                     repository.recordInterceptionEvent(
                         appPackage = detectedPackage,
@@ -152,17 +178,25 @@ class TikTokDetectorService : AccessibilityService() {
                     val expiresAt = repository.startAllowedSession(settings.sessionDurationMin)
                     SessionTimerService.start(applicationContext, expiresAt)
                 }
+            },
+            onOverlayFailed = {
+                isInterceptionInFlight = false
+                serviceScope.launch {
+                    repository.setIdle()
+                }
             }
         )
     }
 
     override fun onInterrupt() {
+        isInterceptionInFlight = false
         if (::overlayManager.isInitialized) {
             overlayManager.dismiss()
         }
     }
 
     override fun onDestroy() {
+        isInterceptionInFlight = false
         if (::overlayManager.isInitialized) {
             overlayManager.dismiss()
         }
@@ -175,10 +209,18 @@ class TikTokDetectorService : AccessibilityService() {
 
     companion object {
         private const val SYSTEM_UI_PACKAGE = "com.android.systemui"
+        private const val EVENT_DEBOUNCE_MS = 400L
+
         val TIKTOK_PACKAGES = setOf(
             "com.zhiliaoapp.musically",
             "com.ss.android.ugc.trill"
         )
+
+        fun shouldInterceptPackage(targetPackage: String?, ownPackage: String): Boolean {
+            if (targetPackage.isNullOrBlank()) return false
+            if (targetPackage == ownPackage || targetPackage == SYSTEM_UI_PACKAGE) return false
+            return targetPackage in TIKTOK_PACKAGES
+        }
 
         @Volatile
         private var instanceRef: WeakReference<TikTokDetectorService>? = null
