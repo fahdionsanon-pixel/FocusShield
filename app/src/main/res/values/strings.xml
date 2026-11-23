@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">FocusShield</string>
+    <string name="accessibility_service_label">FocusShield — Bouclier TikTok</string>
+    <string name="accessibility_service_description">Détecte l\'ouverture de TikTok afin d\'afficher un écran de pause et proposer la redirection vers Reverend Insanity sur LNReader.</string>
+</resources>
