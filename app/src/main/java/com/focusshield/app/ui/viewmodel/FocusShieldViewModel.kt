@@ -114,6 +114,7 @@ class FocusShieldViewModel(
         val targetMin = _focusTimer.value.selectedDurationMin
         val totalSeconds = targetMin * 60
         focusStartTimeMillis = System.currentTimeMillis()
+        val focusEndTimeMillis = focusStartTimeMillis + totalSeconds * 1000L
         _focusTimer.value = _focusTimer.value.copy(
             isRunning = true,
             remainingSeconds = totalSeconds,
@@ -122,27 +123,29 @@ class FocusShieldViewModel(
 
         focusJob?.cancel()
         focusJob = viewModelScope.launch {
-            var remaining = totalSeconds
-            while (isActive && remaining > 0) {
-                delay(1000L)
-                remaining -= 1
+            while (isActive) {
+                val remaining = ((focusEndTimeMillis - System.currentTimeMillis() + 999L) / 1000L)
+                    .toInt()
+                    .coerceAtLeast(0)
                 _focusTimer.value = _focusTimer.value.copy(remainingSeconds = remaining)
-            }
-            if (isActive && remaining == 0) {
-                withContext(Dispatchers.IO) {
-                    repository.recordFocusSession(
-                        startTime = focusStartTimeMillis,
-                        targetDurationMin = targetMin,
-                        actualDurationMin = targetMin,
-                        completed = true
+                if (remaining == 0) {
+                    withContext(Dispatchers.IO) {
+                        repository.recordFocusSession(
+                            startTime = focusStartTimeMillis,
+                            targetDurationMin = targetMin,
+                            actualDurationMin = targetMin,
+                            completed = true
+                        )
+                    }
+                    _focusTimer.value = FocusTimerUiState(
+                        selectedDurationMin = targetMin,
+                        isRunning = false,
+                        remainingSeconds = targetMin * 60,
+                        lastSessionMessage = "Session de $targetMin min terminée et enregistrée."
                     )
+                    break
                 }
-                _focusTimer.value = FocusTimerUiState(
-                    selectedDurationMin = targetMin,
-                    isRunning = false,
-                    remainingSeconds = targetMin * 60,
-                    lastSessionMessage = "Session de $targetMin min terminée et enregistrée."
-                )
+                delay(1000L)
             }
         }
     }
