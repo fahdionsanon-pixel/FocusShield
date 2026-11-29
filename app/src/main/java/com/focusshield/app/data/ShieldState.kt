@@ -15,9 +15,14 @@ enum class ShieldState {
 
 data class PersistedShieldState(
     val state: ShieldState = ShieldState.IDLE,
-    val expiresAtMillis: Long = 0L
+    val expiresAtMillis: Long = 0L,
+    val sessionPaused: Boolean = false,
+    val pausedRemainingMillis: Long = 0L
 ) {
     fun remainingMillis(nowMillis: Long = System.currentTimeMillis()): Long {
+        if (state == ShieldState.SESSION_ALLOWED && sessionPaused) {
+            return pausedRemainingMillis.coerceAtLeast(0L)
+        }
         if (expiresAtMillis <= 0L) return 0L
         return (expiresAtMillis - nowMillis).coerceAtLeast(0L)
     }

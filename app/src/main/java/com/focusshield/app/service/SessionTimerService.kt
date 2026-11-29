@@ -5,8 +5,10 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
@@ -28,6 +30,18 @@ class SessionTimerService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private var timerJob: Job? = null
 
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) {
+                val repository = (application as FocusShieldApp).repository
+                serviceScope.launch {
+                    repository.pauseAllowedSession()
+                    stopSessionTimer()
+                }
+            }
+        }
+    }
+
     private val notificationManager: NotificationManager by lazy {
         getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     }
@@ -37,6 +51,12 @@ class SessionTimerService : Service() {
     override fun onCreate() {
         super.onCreate()
         createNotificationChannel()
+        ContextCompat.registerReceiver(
+            this,
+            screenOffReceiver,
+            IntentFilter(Intent.ACTION_SCREEN_OFF),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -46,18 +66,21 @@ class SessionTimerService : Service() {
                 return START_NOT_STICKY
             }
 
-            ACTION_START_SESSION, null -> {
+            ACTION_START_SESSION -> {
                 isRunning = true
-                val expiresAt = intent?.getLongExtra(EXTRA_EXPIRES_AT, 0L) ?: 0L
+                val expiresAt = intent.getLongExtra(EXTRA_EXPIRES_AT, 0L)
                 val remaining = (expiresAt - System.currentTimeMillis()).coerceAtLeast(1000L)
                 startForegroundWithNotification(
                     "Session TikTok autorisée • ${OverlayManager.formatDuration(remaining)}"
                 )
                 startCountdown(expiresAt)
-                return START_STICKY
+                return START_NOT_STICKY
             }
 
-            else -> return START_NOT_STICKY
+            else -> {
+                stopSessionTimer()
+                return START_NOT_STICKY
+            }
         }
     }
 
@@ -69,6 +92,10 @@ class SessionTimerService : Service() {
             var expiresAt = initialExpiresAt
             if (expiresAt <= 0L) {
                 val state = repository.getEffectiveState()
+                if (state.state != com.focusshield.app.data.ShieldState.SESSION_ALLOWED || state.sessionPaused) {
+                    stopSessionTimer()
+                    return@launch
+                }
                 expiresAt = state.expiresAtMillis
             }
 
@@ -154,6 +181,11 @@ class SessionTimerService : Service() {
 
     override fun onDestroy() {
         isRunning = false
+        try {
+            unregisterReceiver(screenOffReceiver)
+        } catch (_: Exception) {
+            // Receiver may already be unregistered
+        }
         timerJob?.cancel()
         serviceScope.cancel()
         super.onDestroy()

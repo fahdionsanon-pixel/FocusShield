@@ -1,7 +1,13 @@
 package com.focusshield.app.service
 
 import android.accessibilityservice.AccessibilityService
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
 import android.view.accessibility.AccessibilityEvent
+import android.view.inputmethod.InputMethodManager
+import androidx.core.content.ContextCompat
 import com.focusshield.app.FocusShieldApp
 import com.focusshield.app.data.FocusShieldRepository
 import com.focusshield.app.data.ShieldState
@@ -21,7 +27,36 @@ class TikTokDetectorService : AccessibilityService() {
 
     @Volatile
     private var isInterceptionInFlight: Boolean = false
+    @Volatile
+    private var isTikTokInForeground: Boolean = false
     private var lastHandledAtMillis: Long = 0L
+
+    private val screenStateReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            when (intent?.action) {
+                Intent.ACTION_SCREEN_OFF -> {
+                    serviceScope.launch {
+                        repository.pauseAllowedSession()
+                        SessionTimerService.stop(applicationContext)
+                    }
+                }
+
+                Intent.ACTION_USER_PRESENT -> {
+                    if (isTikTokInForeground) {
+                        serviceScope.launch {
+                            val current = repository.getEffectiveState()
+                            if (current.state == ShieldState.SESSION_ALLOWED && current.sessionPaused) {
+                                val expiresAt = repository.resumeAllowedSession()
+                                if (expiresAt != null && !SessionTimerService.isRunning) {
+                                    SessionTimerService.start(applicationContext, expiresAt)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     override fun onServiceConnected() {
         super.onServiceConnected()
@@ -29,13 +64,23 @@ class TikTokDetectorService : AccessibilityService() {
         overlayManager = OverlayManager(this)
         repository = (application as FocusShieldApp).repository
 
-        // Resume active session timer if the device rebooted during SESSION_ALLOWED
+        val screenFilter = IntentFilter().apply {
+            addAction(Intent.ACTION_SCREEN_OFF)
+            addAction(Intent.ACTION_USER_PRESENT)
+        }
+        ContextCompat.registerReceiver(
+            this,
+            screenStateReceiver,
+            screenFilter,
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+
+        // Pause any lingering running session on service restart until TikTok is actually opened again
         serviceScope.launch {
             val effective = repository.getEffectiveState()
-            if (effective.state == ShieldState.SESSION_ALLOWED && effective.remainingMillis() > 0L) {
-                if (!SessionTimerService.isRunning) {
-                    SessionTimerService.start(applicationContext, effective.expiresAtMillis)
-                }
+            if (effective.state == ShieldState.SESSION_ALLOWED && !effective.sessionPaused) {
+                repository.pauseAllowedSession()
+                SessionTimerService.stop(applicationContext)
             } else if (effective.state == ShieldState.FRICTION_ACTIVE) {
                 repository.setIdle()
             }
@@ -48,27 +93,73 @@ class TikTokDetectorService : AccessibilityService() {
         }
 
         val targetPackage = event.packageName?.toString()
-        if (!shouldInterceptPackage(targetPackage, packageName)) {
+        if (targetPackage.isNullOrBlank() || targetPackage == SYSTEM_UI_PACKAGE) {
             return
         }
 
-        if (isInterceptionInFlight || overlayManager.isShowing()) {
-            return
-        }
+        if (shouldInterceptPackage(targetPackage, packageName)) {
+            isTikTokInForeground = true
 
-        val now = System.currentTimeMillis()
-        if (now - lastHandledAtMillis < EVENT_DEBOUNCE_MS) {
-            return
-        }
-        lastHandledAtMillis = now
-        isInterceptionInFlight = true
-
-        serviceScope.launch {
-            try {
-                handleTikTokDetected(targetPackage!!)
-            } catch (_: Exception) {
-                isInterceptionInFlight = false
+            if (isInterceptionInFlight || overlayManager.isShowing()) {
+                return
             }
+
+            val now = System.currentTimeMillis()
+            if (now - lastHandledAtMillis < EVENT_DEBOUNCE_MS) {
+                return
+            }
+            lastHandledAtMillis = now
+            isInterceptionInFlight = true
+
+            serviceScope.launch {
+                try {
+                    handleTikTokDetected(targetPackage)
+                } catch (_: Exception) {
+                    isInterceptionInFlight = false
+                }
+            }
+            return
+        }
+
+        // Ignore soft keyboards / IME windows so typing inside TikTok doesn't pause the session
+        if (isInputMethodPackage(targetPackage)) {
+            return
+        }
+
+        // Ignore our own overlay window events while overlay is active
+        if (targetPackage == packageName && (overlayManager.isShowing() || isInterceptionInFlight)) {
+            return
+        }
+
+        // User switched away from TikTok (Home screen, LNReader, FocusShield, or another app)
+        if (isTikTokInForeground || SessionTimerService.isRunning) {
+            isTikTokInForeground = false
+            lastHandledAtMillis = 0L
+            serviceScope.launch {
+                repository.pauseAllowedSession()
+                SessionTimerService.stop(applicationContext)
+            }
+        }
+
+        // If user navigated away via Home gesture while overlay was displayed, dismiss it cleanly
+        if (overlayManager.isShowing() && targetPackage != packageName) {
+            overlayManager.dismiss()
+            isInterceptionInFlight = false
+            serviceScope.launch {
+                val current = repository.getEffectiveState()
+                if (current.state == ShieldState.FRICTION_ACTIVE) {
+                    repository.setIdle()
+                }
+            }
+        }
+    }
+
+    private fun isInputMethodPackage(pkg: String): Boolean {
+        return try {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.enabledInputMethodList?.any { it.packageName == pkg } == true
+        } catch (_: Exception) {
+            false
         }
     }
 
@@ -79,8 +170,16 @@ class TikTokDetectorService : AccessibilityService() {
         when (currentState.state) {
             ShieldState.SESSION_ALLOWED -> {
                 isInterceptionInFlight = false
-                if (currentState.remainingMillis() > 0L && !SessionTimerService.isRunning) {
-                    SessionTimerService.start(applicationContext, currentState.expiresAtMillis)
+                val activeExpiresAt = if (currentState.sessionPaused) {
+                    repository.resumeAllowedSession()
+                } else if (currentState.remainingMillis() > 0L) {
+                    currentState.expiresAtMillis
+                } else {
+                    null
+                }
+
+                if (activeExpiresAt != null && !SessionTimerService.isRunning) {
+                    SessionTimerService.start(applicationContext, activeExpiresAt)
                 }
             }
 
@@ -170,6 +269,7 @@ class TikTokDetectorService : AccessibilityService() {
             },
             onBypass = {
                 isInterceptionInFlight = false
+                isTikTokInForeground = true
                 serviceScope.launch {
                     repository.recordInterceptionEvent(
                         appPackage = detectedPackage,
@@ -197,6 +297,11 @@ class TikTokDetectorService : AccessibilityService() {
 
     override fun onDestroy() {
         isInterceptionInFlight = false
+        try {
+            unregisterReceiver(screenStateReceiver)
+        } catch (_: Exception) {
+            // Receiver may not have been registered
+        }
         if (::overlayManager.isInitialized) {
             overlayManager.dismiss()
         }

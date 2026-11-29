@@ -36,6 +36,16 @@ class FocusShieldLogicTest {
 
         val idle = PersistedShieldState(ShieldState.IDLE, 0L)
         assertEquals(0L, idle.remainingMillis(now))
+
+        val paused = PersistedShieldState(
+            state = ShieldState.SESSION_ALLOWED,
+            expiresAtMillis = 0L,
+            sessionPaused = true,
+            pausedRemainingMillis = 12 * 60_000L
+        )
+        // Paused session stays frozen regardless of wall-clock time advancing
+        assertEquals(12 * 60_000L, paused.remainingMillis(now))
+        assertEquals(12 * 60_000L, paused.remainingMillis(now + 3_600_000L))
     }
 
     @Test

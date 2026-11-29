@@ -56,10 +56,12 @@ fun DashboardScreen(
 ) {
     var nowMillis by remember { mutableLongStateOf(System.currentTimeMillis()) }
 
-    LaunchedEffect(shieldState.state, shieldState.expiresAtMillis) {
-        while (shieldState.state == ShieldState.SESSION_ALLOWED ||
-            shieldState.state == ShieldState.COOLDOWN_LOCKED
-        ) {
+    LaunchedEffect(shieldState.state, shieldState.expiresAtMillis, shieldState.sessionPaused) {
+        val isTickingSession =
+            shieldState.state == ShieldState.SESSION_ALLOWED && !shieldState.sessionPaused
+        val isTickingCooldown = shieldState.state == ShieldState.COOLDOWN_LOCKED
+
+        while (isTickingSession || isTickingCooldown) {
             nowMillis = System.currentTimeMillis()
             if (shieldState.expiresAtMillis in 1..nowMillis) {
                 onRefreshState()
@@ -73,6 +75,10 @@ fun DashboardScreen(
     val (statusLabel, statusSubtext) = when {
         !permissionsStatus.allGranted -> {
             "Incomplet" to "Autorisations requises pour activer le bouclier"
+        }
+
+        shieldState.state == ShieldState.SESSION_ALLOWED && shieldState.sessionPaused && remaining > 0L -> {
+            "En pause" to "Temps restant : ${OverlayManager.formatDuration(remaining)} (reprend sur TikTok)"
         }
 
         shieldState.state == ShieldState.SESSION_ALLOWED && remaining > 0L -> {
